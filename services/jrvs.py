@@ -447,13 +447,23 @@ APP_DIR = os.path.dirname(SERVICE_DIR)
 #   - Qwen3 世代、enable_thinking=False 训练分布：Hub 模型模板自带空 think 段，直接回答
 #   - 训练上下文 32768 tokens，qwen3 架构；Ollama 标签窗口 40K
 MODELS = {
+    # 对话主力：JRVS-7B-1.2.2（最稳定，双人设 SFT：JRVS/Kirara）
     "kiraraModelC": {
         "name": "JRVS-7B-1.2.2 (System 1)",
         "path": None,
-        "ollama_model": "televideo-ai/JRVS-8B-1.3.0:latest",
+        "ollama_model": "televideo-ai/JRVS-7B-1.2.2:latest",
         "source": "hub",
         "personality": "daily",
         "system": "System 1"
+    },
+    # 编排器专用：JRVS-8B-1.3.0（输出 SimChat 命令 /$ SKILL:... / /@ MODEL:...）
+    "kiraraOrchestrator": {
+        "name": "JRVS-8B-1.3.0 (Orchestrator)",
+        "path": None,
+        "ollama_model": "televideo-ai/JRVS-8B-1.3.0:latest",
+        "source": "hub",
+        "personality": "router",
+        "system": "Orchestrator"
     },
     "kiraraModelO": {
         "name": "Kirara Expert (System 2)",
@@ -471,6 +481,9 @@ MODELS = {
 # 默认模型
 DEFAULT_MODEL = "kiraraModelC"
 MODEL_PATH = MODELS[DEFAULT_MODEL]["path"]
+
+# 编排器模型标记（JRVS-8B-1.3.0 输出 SimChat 命令；纯聊天时输出此标记）
+ORCHESTRATOR_DIRECT_TAG = "<DIRECT>"
 
 CHROMA_PATH = os.path.join(APP_DIR, "memories", "kirara_memory")
 EMBED_MODEL = 'all-MiniLM-L6-v2'
@@ -2498,6 +2511,51 @@ class JRVS_Kernel:
             self.current_model = model_key
         return success, message
 
+    def _orchestrator_route(self, user_input, session_id=None):
+        """JRVS-8B-1.3.0 编排器先行判定（独立于对话模型的 ollama 通道）。
+
+        返回 (decision, result)：
+          ("command", result)  命中编排命令，result = orchestrator.orchestrate() 结果
+          ("direct", None)     纯聊天，交给对话模型（JRVS-7B 双人设）
+          (None, None)         编排器不可用，回退旧语义（对话模型输出再解析）
+        """
+        if not OLLAMA_AVAILABLE:
+            return (None, None)
+        cfg = MODELS.get("kiraraOrchestrator")
+        if not cfg or not cfg.get("ollama_model"):
+            return (None, None)
+        try:
+            import ollama
+            skills = sorted(self.orchestrator.skill_registry.keys())
+            skill_hint = ("可用技能: " + ", ".join(skills)) if skills else "当前无可用技能"
+            system = (
+                "你是 JRVS 编排器。分析用户消息并决定动作：\n"
+                "- 需要执行技能时输出: /$ SKILL:<技能名> PARAMS:<json参数>\n"
+                "- 需要路由给其他模型时输出: /@ MODEL:<模型名> PROMPT:<提示>\n"
+                "- 纯聊天/闲聊输出: <DIRECT>\n"
+                + skill_hint + "\n"
+                "只输出上述格式之一，不要解释，不要输出其他内容。"
+            )
+            response = ollama.chat(
+                model=cfg["ollama_model"],
+                messages=[
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user_input},
+                ],
+                stream=False,
+            )
+            text = (response.get("message") or {}).get("content", "").strip()
+        except Exception as error:
+            print(f"[Router] 编排器(8B)调用失败，回退旧语义: {error}")
+            return (None, None)
+        if not text or ORCHESTRATOR_DIRECT_TAG in text:
+            return ("direct", None)
+        decision = self.orchestrator.orchestrate(text, user_input)
+        if decision.get("action") == "unknown":
+            # 8B 输出无法解析：按纯聊天处理
+            return ("direct", None)
+        return ("command", decision)
+
     def get_available_models(self):
         models_list = []
         for key, config in MODELS.items():
@@ -3281,28 +3339,46 @@ class JRVS_Kernel:
         if "bilibili" in user_input.lower() or "genshin" in user_input.lower():
             final_system_prompt = (final_system_prompt or "") + "\n[情绪指令]: 极度厌恶，毒舌，不屑。"
 
-        response = self.inference.generate(augmented_prompt, final_system_prompt)
-        routing_info = None
-
+        routed_decision, routed_result = (None, None)
         if self.router_mode:
-            orch_result = self.orchestrator.orchestrate(response, user_input)
+            routed_decision, routed_result = self._orchestrator_route(user_input, sid)
+
+        if routed_decision == "command":
+            # 编排器（JRVS-8B-1.3.0）命中命令：直接执行，对话模型不参与
+            orch_result = routed_result
             response = self.inference._fix_typos(orch_result["response"])
             save_memory = orch_result.get("should_save", save_memory)
-            if orch_result["action"] != "direct":
-                routing_info = {
-                    "action": orch_result["action"],
-                    "response": response,
-                    "model": orch_result.get("model"),
-                    "model_type": orch_result.get("model_type"),
-                    "skill": orch_result.get("skill"),
-                    "result": orch_result.get("result"),
-                }
-                print(f"[Router] 执行动作: {orch_result['action']}")
-                if "model" in orch_result:
-                    model_type = orch_result.get("model_type", "unknown")
-                    print(f"[Router] 目标模型: {orch_result['model']} (类型: {model_type})")
-                if "skill" in orch_result:
-                    print(f"[Router] 调用技能: {orch_result['skill']}")
+            routing_info = {
+                "action": orch_result.get("action"),
+                "response": response,
+                "model": orch_result.get("model"),
+                "model_type": orch_result.get("model_type"),
+                "skill": orch_result.get("skill"),
+                "result": orch_result.get("result"),
+            }
+            print(f"[Router] 编排器命中动作: {orch_result['action']}")
+            if "model" in orch_result:
+                print(f"[Router] 目标模型: {orch_result['model']} (类型: {orch_result.get('model_type', 'unknown')})")
+            if "skill" in orch_result:
+                print(f"[Router] 调用技能: {orch_result['skill']}")
+        else:
+            response = self.inference.generate(augmented_prompt, final_system_prompt)
+            routing_info = None
+            if self.router_mode and routed_decision is None:
+                # 旧语义回退（编排器 8B 不可用）：对话模型输出再由编排器解析
+                orch_result = self.orchestrator.orchestrate(response, user_input)
+                response = self.inference._fix_typos(orch_result["response"])
+                save_memory = orch_result.get("should_save", save_memory)
+                if orch_result["action"] != "direct":
+                    routing_info = {
+                        "action": orch_result["action"],
+                        "response": response,
+                        "model": orch_result.get("model"),
+                        "model_type": orch_result.get("model_type"),
+                        "skill": orch_result.get("skill"),
+                        "result": orch_result.get("result"),
+                    }
+                    print(f"[Router] 执行动作: {orch_result['action']}")
 
         # 现实审视：命中则跳过 save_memory，把 reality_check 下发前端
         rc = self._reality_check(response, sid)
@@ -3408,27 +3484,16 @@ class JRVS_Kernel:
             final_system_prompt = (final_system_prompt or "") + "\n[情绪指令]: 极度厌恶，毒舌，不屑。"
 
         full_response = []
-        for token in self.inference.generate_stream(augmented_prompt, final_system_prompt):
-            full_response.append(token)
-            yield token
-
-        response = "".join(full_response)
-
-        # 现实审视：检测模型完整输出是否含偏见/不适内容
-        # 命中则 yield sentinel + return，跳过 Router 与 save_memory 三连（不入 mem.txt/buffer/ChromaDB）
-        if self.reality_checker is not None:
-            rc = self.reality_checker.detect(response)
-            if rc["violation"]:
-                self._reality_check_count[sid] = self._reality_check_count.get(sid, 0) + 1
-                print(f"[RealityCheck] 模型输出命中 {rc['category']}（score={rc['score']:.2f}），吞掉+不写记忆")
-                yield {"__reality_check__": rc}
-                return
-
-        # Router 模式：对完整响应做路由后处理
+        routed_decision, routed_result = (None, None)
         if self.router_mode:
-            orch_result = self.orchestrator.orchestrate(response, user_input)
+            routed_decision, routed_result = self._orchestrator_route(user_input, sid)
+
+        if routed_decision == "command":
+            # 编排器（JRVS-8B-1.3.0）命中命令：直接执行，不走流式对话
+            orch_result = routed_result
             response = self.inference._fix_typos(orch_result["response"])
             save_memory = orch_result.get("should_save", save_memory)
+            yield response
             action = orch_result.get("action")
             if action == "skill":
                 yield self._wf_event("skill", "技能调用",
@@ -3438,6 +3503,37 @@ class JRVS_Kernel:
                 yield self._wf_event("model", "模型路由",
                                      f"{orch_result.get('model') or 'unknown'} · {model_type}",
                                      state="done")
+        else:
+            for token in self.inference.generate_stream(augmented_prompt, final_system_prompt):
+                full_response.append(token)
+                yield token
+
+            response = "".join(full_response)
+
+            # 现实审视：检测模型完整输出是否含偏见/不适内容
+            # 命中则 yield sentinel + return，跳过 Router 与 save_memory 三连（不入 mem.txt/buffer/ChromaDB）
+            if self.reality_checker is not None:
+                rc = self.reality_checker.detect(response)
+                if rc["violation"]:
+                    self._reality_check_count[sid] = self._reality_check_count.get(sid, 0) + 1
+                    print(f"[RealityCheck] 模型输出命中 {rc['category']}（score={rc['score']:.2f}），吞掉+不写记忆")
+                    yield {"__reality_check__": rc}
+                    return
+
+            # Router 模式：编排器 8B 不可用时回退旧语义（解析对话模型输出中的命令）
+            if self.router_mode and routed_decision is None:
+                orch_result = self.orchestrator.orchestrate(response, user_input)
+                response = self.inference._fix_typos(orch_result["response"])
+                save_memory = orch_result.get("should_save", save_memory)
+                action = orch_result.get("action")
+                if action == "skill":
+                    yield self._wf_event("skill", "技能调用",
+                                         str(orch_result.get("skill") or "unknown"), state="done")
+                elif action == "model":
+                    model_type = str(orch_result.get("model_type") or "unknown").upper()
+                    yield self._wf_event("model", "模型路由",
+                                         f"{orch_result.get('model') or 'unknown'} · {model_type}",
+                                         state="done")
 
         if save_memory:
             self.append_memory(user_input, response)

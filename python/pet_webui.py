@@ -28,6 +28,14 @@ class PanelApi(object):
 
     # ---- 通用 ----
 
+    def _auth_headers(self):
+        """发行版会话令牌：无 token 时返回普通头（宿主未启用保护则不需要）。"""
+        token = (self._spec.get("token") or "").strip()
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["X-Kirara-Token"] = token
+        return headers
+
     def bootstrap(self):
         self._ready.set()
         return {
@@ -60,7 +68,8 @@ class PanelApi(object):
         if not base:
             return {"ok": False, "error": "未找到 SimChat 服务地址"}
         try:
-            self._ensure_session(base)
+            if self._spec.get("ensure_session", True):
+                self._ensure_session(base)
         except RuntimeError as error:
             return {"ok": False, "error": str(error)}
         data = self._read_session()
@@ -71,7 +80,7 @@ class PanelApi(object):
         }).encode("utf-8")
         request = urllib.request.Request(
             base + "/api/chat", data=payload, method="POST",
-            headers={"Content-Type": "application/json"},
+            headers=self._auth_headers(),
         )
         final = ""
         error_text = ""
@@ -110,7 +119,7 @@ class PanelApi(object):
         request = urllib.request.Request(
             base + "/api/mods/chat-cards/%s/ensure" % mod_id,
             data=b"{}", method="POST",
-            headers={"Content-Type": "application/json"},
+            headers=self._auth_headers(),
         )
         try:
             with urllib.request.urlopen(request, timeout=15) as response:

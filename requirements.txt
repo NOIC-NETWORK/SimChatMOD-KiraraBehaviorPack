@@ -13,3 +13,5 @@ pyttsx3
 # 桌宠窗口脚本 python/pet_window.py（仅 Windows，手动运行）
 pywin32
 pillow
+# 桌宠子窗口的网页嵌入（皮肤 / 提示词），依赖 Edge WebView2 Runtime
+pywebview

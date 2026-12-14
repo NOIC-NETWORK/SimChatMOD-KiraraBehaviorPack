@@ -131,6 +131,23 @@ _CHAT_ASYNC_MSG = win32con.WM_APP + 21
 _THUMB_CACHE = {}
 
 _BASE_HEIGHT = 480          # 立绘基准高度（设备无关像素）
+_ORB_SIZE = 200             # 「Kirara 圆球」形态的球直径（设备无关像素）
+# 圆球形态直接用她的本体 logo，不从立绘裁头像
+_ORB_SPRITE = os.path.join(_PACKAGE_DIR, "sprites", "logos", "kirara-3.png")
+_HEIGHT_MIN = 340           # 立绘高度下限
+_HEIGHT_MAX = 720           # 立绘高度上限
+_HEIGHT_STEP = 40           # 立绘高度步进
+
+# 桌宠设置：写在 MOD 自己的 mod-data 目录，不碰 kernel 的 data/
+_SETTINGS_PATH = os.path.join(_PACKAGE_DIR, "memories", "pet_settings.json")
+_DEFAULT_SETTINGS = {
+    "height": _BASE_HEIGHT,     # 立绘高度
+    "form": "figure",           # figure=立绘 / orb=Kirara 圆球
+    "chat_target": "hub",       # hub=Kirara 中枢（mod-kirara）/ current=最近一次对话
+    "hud_hotkey": "Ctrl+Win+J",  # Kirara HUD 快捷键（P2 生效，这里只登记）
+    "skin": "",                 # 上次穿的服装文件名（空=默认立绘）
+}
+
 _BTN_DIAMETER = 56          # 与 web/index.html 的 .orb-btn 一致
 _BTN_RENDER_RADIUS = 60.0   # 按钮预渲染半径（px）
 
@@ -506,6 +523,16 @@ def _clip_text(font, text, max_width):
 # ---- 会话存储（只读：不写盘、不新建、不删除） ----
 
 
+def _session_token():
+    """读取发行版会话令牌（.simchat/data/session_token）；读不到返回空串。"""
+    path = os.path.join(_SIMCHAT_DIR, "data", "session_token")
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""
+
+
 def _load_session_detail(sid):
     """按 id 读取单个会话（含 messages）；id 只允许字母数字与 -_，防止路径穿越。"""
     if not isinstance(sid, str) or not sid:
@@ -545,6 +572,75 @@ def _http_error_message(body):
     if isinstance(data, dict):
         return str(data.get("error") or data.get("message") or "").strip()[:200]
     return ""
+
+
+# ---- 桌宠设置（MOD 自己的 mod-data） ----
+
+
+def _load_pet_settings():
+    """读配置；文件缺失/损坏时退回默认值，不让桌宠因为一个坏 JSON 起不来。"""
+    data = dict(_DEFAULT_SETTINGS)
+    try:
+        with open(_SETTINGS_PATH, "r", encoding="utf-8") as handle:
+            stored = json.load(handle)
+    except (OSError, ValueError):
+        return data
+    if isinstance(stored, dict):
+        for key in _DEFAULT_SETTINGS:
+            if key in stored:
+                data[key] = stored[key]
+    return data
+
+
+def _save_pet_settings(updates):
+    """合并并落盘；写失败只返回当前值，不抛给调用方（设置面板不该被磁盘问题卡住）。"""
+    data = _load_pet_settings()
+    data.update(updates or {})
+    try:
+        os.makedirs(os.path.dirname(_SETTINGS_PATH), exist_ok=True)
+        temporary = _SETTINGS_PATH + ".tmp"
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+        os.replace(temporary, _SETTINGS_PATH)
+    except OSError:
+        pass
+    return data
+
+
+def _latest_session_id():
+    """「当前对话」= sessions 里 updated_at 最新的一条普通对话。
+
+    跳过 agent_ / im- / wf_ 前缀的会话：那些不是人在聊的对话，
+    挂上去会让桌宠把消息发进错误的地方。
+    """
+    try:
+        names = os.listdir(_SESSIONS_DIR)
+    except OSError:
+        return _KIRARA_SESSION_ID
+    newest = None
+    newest_ts = -1.0
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        sid = name[: -len(".json")]
+        if sid.startswith(("agent_", "im-", "wf_")):
+            continue
+        data = _load_session_detail(sid)
+        if not isinstance(data, dict) or data.get("mode") == "agent":
+            continue
+        try:
+            stamp = float(data.get("updated_at") or 0.0)
+        except (TypeError, ValueError):
+            stamp = 0.0
+        if stamp > newest_ts:
+            newest, newest_ts = sid, stamp
+    return newest or _KIRARA_SESSION_ID
+
+
+def _session_title(sid):
+    """会话标题；读不到时用 id 顶替。"""
+    data = _load_session_detail(sid) or {}
+    return str(data.get("title") or sid)
 
 
 # ---- 皮肤发现与缩略图 ----
@@ -769,8 +865,28 @@ class LayeredPet:
     """分层窗口桌宠；start() 在后台线程跑消息循环。"""
 
     def __init__(self, sprite_path=None, height=_BASE_HEIGHT):
-        self.sprite_path = sprite_path or _DEFAULT_SPRITE
-        self.height = height
+        self._settings = _load_pet_settings()
+        self.form = "orb" if self._settings.get("form") == "orb" else "figure"
+        try:
+            stored_height = int(self._settings.get("height") or height)
+        except (TypeError, ValueError):
+            stored_height = height
+        self.height = min(_HEIGHT_MAX, max(_HEIGHT_MIN, stored_height))
+        self.chat_target = "current" if self._settings.get("chat_target") == "current" else "hub"
+        self.hud_hotkey = str(self._settings.get("hud_hotkey") or "Ctrl+Win+J")
+        # 服装记忆：上次穿的皮肤优先于默认立绘，但显式传入的 sprite_path 仍然最高优先
+        remembered = str(self._settings.get("skin") or "")
+        remembered_path = os.path.join(_COMMON_DIR, remembered) if remembered else ""
+        if sprite_path:
+            if not os.path.isfile(sprite_path) and remembered_path and os.path.isfile(remembered_path):
+                sprite_path = None
+        if sprite_path:
+            self.sprite_path = sprite_path
+        elif (remembered_path and os.path.isfile(remembered_path)
+              and remembered not in _SKIN_DISABLED):
+            self.sprite_path = remembered_path
+        else:
+            self.sprite_path = _DEFAULT_SPRITE
         self.hwnd = None
         self._size = (0, 0)
         self._alpha = b""
@@ -780,6 +896,8 @@ class LayeredPet:
 
         self._dpi = 1.0
         self._skin_picker = None
+        self._settings_panel = None
+        self._context_panel = None
         self._prompt_panel = None  # 兼容旧命名；实际是 Kirara 对话面板
         # WebView2 面板：kind -> Popen（目前只有对话面板）
         self._web_panels = {}
@@ -918,6 +1036,12 @@ class LayeredPet:
         if not os.path.isfile(path):
             path = _DEFAULT_SPRITE
         image = _load_sprite_image(path, self._sprite_target_height())
+        if self.form == "orb":
+            # 圆球形态：直接加载她的本体 logo（不裁立绘、不套蒙版）。
+            # 环与按钮的几何都由 _compute_metrics 按图片尺寸推导，换图即等于换形态。
+            orb_height = max(96, int(round(_ORB_SIZE * self._dpi)))
+            if os.path.isfile(_ORB_SPRITE):
+                image = _load_sprite_image(_ORB_SPRITE, orb_height)
         self._sprite_img = image
         self._sprite_alpha = image.getchannel("A").tobytes()
         self._metrics = self._compute_metrics()
@@ -1526,9 +1650,9 @@ class LayeredPet:
         elif key == "plugin":
             self._show_bubble("插件面板尚未接入。", 2.4)
         elif key == "settings":
-            self._show_bubble("设置面板尚未接入。", 2.4)
+            self._open_settings_panel()
         elif key == "context":
-            self._show_bubble("上下文面板尚未接入。", 2.4)
+            self._open_context_panel()
         elif key == "outfit":
             self._open_skin_picker()
         elif key == "exit":
@@ -1564,6 +1688,31 @@ class LayeredPet:
     def _close_prompt_panel(self):
         if self._prompt_panel is not None and self._prompt_panel.hwnd:
             self._prompt_panel.close()
+
+    def _open_settings_panel(self):
+        """「设置」珠子：原生面板，改完立刻生效并落盘。"""
+        if self._settings_panel is not None and self._settings_panel.hwnd:
+            self._settings_panel.bring_to_front()
+            return
+        self._settings_panel = SettingsWindow(self, self._dpi)
+        self._settings_panel.show()
+
+    def _close_settings_panel(self):
+        if self._settings_panel is not None and self._settings_panel.hwnd:
+            self._settings_panel.close()
+
+    def _open_context_panel(self):
+        """「上下文」珠子：只读展示当前会话与模型信息。"""
+        if self._context_panel is not None and self._context_panel.hwnd:
+            self._context_panel.reload()
+            self._context_panel.bring_to_front()
+            return
+        self._context_panel = ContextWindow(self, self._dpi)
+        self._context_panel.show()
+
+    def _close_context_panel(self):
+        if self._context_panel is not None and self._context_panel.hwnd:
+            self._context_panel.close()
 
     # ---- WebView2 面板（目前仅「提示词」对话面板） ----
 
@@ -1682,6 +1831,10 @@ class LayeredPet:
         if x < work[0]:
             x = work[0]
         y = min(max(work[1], pet[1]), work[1] + work[3] - height)
+        # 会话目标：hub 固定 Kirara 中枢；current 跟随最近一次对话
+        target_sid = (
+            _latest_session_id() if self.chat_target == "current" else _KIRARA_SESSION_ID
+        )
         return {
             "panel": kind,
             "entry": _WEBUI_ENTRY,
@@ -1692,10 +1845,14 @@ class LayeredPet:
             "y": int(y),
             "dpi": d,
             "title": "提示词",
-            "session_id": _KIRARA_SESSION_ID,
+            "session_id": target_sid,
+            # 只有中枢会话需要宿主按 MOD 声明创建；跟随「当前对话」时它本来就存在
+            "ensure_session": target_sid == _KIRARA_SESSION_ID,
             "sessions_dir": _SESSIONS_DIR,
             "server_base": _server_base_url() or "",
             "mod_id": _KIRARA_MOD_ID,
+            # 发行版会话令牌：面板调宿主写敏感 API 时携带
+            "token": _session_token(),
         }
 
     def apply_skin(self, label, filename):
@@ -1716,8 +1873,42 @@ class LayeredPet:
             self._reload_sprite()
             self._show_bubble("皮肤加载失败：" + label, 2.8)
             return False
+        self._settings = _save_pet_settings({"skin": filename})
         self._show_bubble("服装：" + label, 2.0)
         return True
+
+    # ---- 设置应用（设置面板调用；改完立刻生效并落盘） ----
+
+    def set_pet_height(self, value):
+        value = min(_HEIGHT_MAX, max(_HEIGHT_MIN, int(value)))
+        if value == self.height:
+            return
+        self.height = value
+        self._settings = _save_pet_settings({"height": value})
+        self._reload_sprite()
+
+    def set_pet_form(self, form):
+        form = "orb" if form == "orb" else "figure"
+        if form == self.form:
+            return
+        self.form = form
+        self._settings = _save_pet_settings({"form": form})
+        self._reload_sprite()
+
+    def set_chat_target(self, target):
+        target = "current" if target == "current" else "hub"
+        if target == self.chat_target:
+            return
+        self.chat_target = target
+        self._settings = _save_pet_settings({"chat_target": target})
+        # 目标换了：已经开着的对话面板要按新目标重读会话
+        if self._prompt_panel is not None and self._prompt_panel.hwnd:
+            self._prompt_panel.reload()
+
+    def set_hud_hotkey(self, combo):
+        combo = str(combo or "").strip() or _DEFAULT_SETTINGS["hud_hotkey"]
+        self.hud_hotkey = combo
+        self._settings = _save_pet_settings({"hud_hotkey": combo})
 
     def _go_home(self):
         win32gui.SetWindowPos(
@@ -1749,6 +1940,8 @@ class LayeredPet:
 
     def _on_destroy(self, hwnd, msg, wparam, lparam):
         self._close_skin_picker()
+        self._close_settings_panel()
+        self._close_context_panel()
         self._close_prompt_panel()
         self._close_all_web_panels()
         self.hwnd = None
@@ -2475,6 +2668,388 @@ class SkinPickerWindow(PopupWindow):
         return specs
 
 
+class SettingsWindow(PopupWindow):
+    """「设置」内容页：立绘大小、形态、会话目标、HUD 快捷键。
+
+    改动立刻作用到桌宠并写入 memories/pet_settings.json，没有「保存」按钮。
+    """
+
+    TITLE = "设置"
+    HINT = "改动立即生效"
+    WINDOW_TITLE = "Kirara 设置"
+    CURSOR = win32con.IDC_HAND
+
+    WIDTH = 400
+    ROW_H = 46
+
+    def __init__(self, owner, dpi):
+        self._capturing = False
+        self._capture_note = ""
+        self._rows = []
+        super().__init__(owner, dpi)
+
+    # ---- 布局 ----
+
+    def _content_layout(self):
+        d = self._dpi
+        self._row_h = int(round(self.ROW_H * d))
+        width = int(round(self.WIDTH * d))
+        rows_top = self._pad + self._title_h + int(round(6 * d))
+        footer_h = int(round(26 * d))
+        count = 5
+        self._size = (width, rows_top + self._row_h * count + footer_h + self._pad)
+        left = self._pad
+        right = width - self._pad
+        self._rows = [
+            (left, rows_top + index * self._row_h, right,
+             rows_top + (index + 1) * self._row_h)
+            for index in range(count)
+        ]
+        self._footer_y = rows_top + self._row_h * count + int(round(6 * d))
+
+        gap = int(round(6 * d))
+        seg_h = int(round(26 * d))
+
+        def row_center(row):
+            return (row[1] + row[3]) // 2
+
+        def seg_rect(row, index, count_in_row, seg_w):
+            """从右往左排分段块，返回第 index 个（从左数）的矩形。"""
+            total = seg_w * count_in_row + gap * (count_in_row - 1)
+            x = right - total + index * (seg_w + gap)
+            cy = row_center(row)
+            return (x, cy - seg_h // 2, x + seg_w, cy + seg_h // 2)
+
+        small = int(round(30 * d))
+        value_w = int(round(64 * d))
+        # 行 0：立绘大小 [-] 480 [+]
+        row0 = self._rows[0]
+        total0 = small * 2 + value_w + gap * 2
+        cy0 = row_center(row0)
+        x0 = right - total0
+        self._height_minus = (x0, cy0 - small // 2, x0 + small, cy0 + small // 2)
+        self._height_value = (x0 + small + gap, cy0 - small // 2,
+                              x0 + small + gap + value_w, cy0 + small // 2)
+        self._height_plus = (x0 + small + gap + value_w + gap, cy0 - small // 2,
+                             x0 + total0, cy0 + small // 2)
+        # 行 1：形态 [立绘][圆球]
+        self._form_rects = [seg_rect(self._rows[1], i, 2, int(round(74 * d))) for i in range(2)]
+        # 行 2：会话目标 [Kirara 中枢][当前对话]
+        self._target_rects = [seg_rect(self._rows[2], i, 2, int(round(104 * d))) for i in range(2)]
+        # 行 3：HUD 快捷键（整块可点，点击进入捕获）
+        self._hotkey_rect = [seg_rect(self._rows[3], 0, 1, int(round(150 * d)))][0]
+
+    # ---- 控件绘制 ----
+
+    def _draw_seg(self, draw, rect, text, selected):
+        d = self._dpi
+        radius = int(round(8 * d))
+        draw.rounded_rectangle(
+            rect,
+            radius=radius,
+            fill=(_UI_GOLD_FILL if selected else _UI_WHITE) + (255,),
+            outline=(_UI_GOLD if selected else _UI_PINK) + (255,),
+            width=max(2, int(round(2 * d))),
+        )
+        draw.text(((rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0), text,
+                  font=_font(12 * d),
+                  fill=(_UI_PURPLE if selected else _UI_TEXT) + (255,), anchor="mm")
+
+    def _draw_content(self, canvas, draw):
+        d = self._dpi
+        label_font = _font(12.5 * d)
+        row_font = _font(12 * d)
+        labels = ("立绘大小", "形态", "会话目标", "Kirara HUD 快捷键", "服装记忆")
+        for index, row in enumerate(self._rows):
+            cy = (row[1] + row[3]) / 2.0
+            draw.text((row[0], cy), labels[index], font=label_font,
+                      fill=_UI_PURPLE + (255,), anchor="lm")
+            if index + 1 < len(self._rows):
+                draw.line([(row[0], row[3]), (row[2], row[3])],
+                          fill=(_UI_PINK[0], _UI_PINK[1], _UI_PINK[2], 44),
+                          width=max(1, int(round(d))))
+
+        owner = self.owner
+        # 立绘大小
+        for rect, text in ((self._height_minus, "−"), (self._height_plus, "+")):
+            self._draw_seg(draw, rect, text, False)
+        draw.text(((self._height_value[0] + self._height_value[2]) / 2.0,
+                   (self._height_value[1] + self._height_value[3]) / 2.0),
+                  str(getattr(owner, "height", _BASE_HEIGHT)),
+                  font=row_font, fill=_UI_TEXT + (255,), anchor="mm")
+        # 形态
+        form = getattr(owner, "form", "figure")
+        for rect, key, text in zip(self._form_rects, ("figure", "orb"), ("立绘", "圆球")):
+            self._draw_seg(draw, rect, text, form == key)
+        # 会话目标
+        target = getattr(owner, "chat_target", "hub")
+        for rect, key, text in zip(self._target_rects, ("hub", "current"),
+                                   ("Kirara 中枢", "当前对话")):
+            self._draw_seg(draw, rect, text, target == key)
+        # HUD 快捷键（捕获中显示提示）
+        hotkey_text = "按下组合键…" if self._capturing else getattr(owner, "hud_hotkey", "Ctrl+Win+J")
+        self._draw_seg(draw, self._hotkey_rect, hotkey_text, self._capturing)
+        # 服装记忆：只读
+        memory_text = "已开启" if getattr(owner, "_settings", {}).get("skin") else "默认立绘"
+        draw.text((self._hotkey_rect[2], (self._rows[4][1] + self._rows[4][3]) // 2),
+                  memory_text, font=row_font, fill=_UI_MUTED + (255,), anchor="rm")
+        # 底部说明
+        note = self._capture_note or "设置写进 MOD 的 memories/pet_settings.json"
+        draw.text((self._rows[4][0], self._footer_y), note,
+                  font=_font(10.5 * d), fill=_UI_MUTED + (255,), anchor="lm")
+
+    # ---- 交互 ----
+
+    def _content_hit(self, local_x, local_y):
+        def inside(rect):
+            return rect[0] <= local_x <= rect[2] and rect[1] <= local_y <= rect[3]
+
+        if inside(self._height_minus):
+            return ("height", -_HEIGHT_STEP)
+        if inside(self._height_plus):
+            return ("height", _HEIGHT_STEP)
+        for rect, key in zip(self._form_rects, ("figure", "orb")):
+            if inside(rect):
+                return ("form", key)
+        for rect, key in zip(self._target_rects, ("hub", "current")):
+            if inside(rect):
+                return ("target", key)
+        if inside(self._hotkey_rect):
+            return ("hotkey", None)
+        return None
+
+    def _content_click(self, target):
+        if not isinstance(target, tuple):
+            return
+        kind, value = target
+        owner = self.owner
+        if kind == "height":
+            owner.set_pet_height(getattr(owner, "height", _BASE_HEIGHT) + value)
+        elif kind == "form":
+            owner.set_pet_form(value)
+        elif kind == "target":
+            owner.set_chat_target(value)
+        elif kind == "hotkey":
+            self._capturing = True
+            self._capture_note = "按住 Ctrl / Win / Alt 再按一个字母或 F1–F12；Esc 取消"
+            if self.hwnd:
+                win32gui.SetFocus(self.hwnd)
+        self._render()
+
+    def _content_key(self, wparam):
+        if not self._capturing:
+            return False
+        if wparam == win32con.VK_ESCAPE:
+            self._capturing = False
+            self._capture_note = ""
+            self._render()
+            return True
+        # 忽略修饰键自身的按下事件
+        if wparam in (win32con.VK_SHIFT, win32con.VK_CONTROL, win32con.VK_MENU,
+                      win32con.VK_LWIN, win32con.VK_RWIN, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5):
+            return True
+        modifiers = []
+        if win32api.GetKeyState(win32con.VK_CONTROL) & 0x8000:
+            modifiers.append("Ctrl")
+        if win32api.GetKeyState(win32con.VK_MENU) & 0x8000:
+            modifiers.append("Alt")
+        if (win32api.GetKeyState(win32con.VK_LWIN) |
+                win32api.GetKeyState(win32con.VK_RWIN)) & 0x8000:
+            modifiers.append("Win")
+        if not modifiers:
+            self._capture_note = "必须带 Ctrl 或 Win，避免和普通按键冲突"
+            self._render()
+            return True
+        if 0x30 <= wparam <= 0x39 or 0x41 <= wparam <= 0x5A:
+            main = chr(wparam)
+        elif 0x70 <= wparam <= 0x7B:
+            main = "F%d" % (wparam - 0x6F)
+        elif wparam == win32con.VK_SPACE:
+            main = "Space"
+        else:
+            self._capture_note = "这个键不支持，用字母、数字或 F1–F12"
+            self._render()
+            return True
+        self.owner.set_hud_hotkey("+".join(modifiers + [main]))
+        self._capturing = False
+        self._capture_note = ""
+        self._render()
+        return True
+
+
+class ContextWindow(PopupWindow):
+    """「上下文」内容页：只读展示桌宠对话目标、最近几轮、模型与服务状态。
+
+    数据全部来自本地文件（会话 JSON、manifest.json、lifecycle_server.json），
+    不做任何写入；服务探活放在后台线程，不阻塞窗口出现。
+    """
+
+    TITLE = "上下文"
+    HINT = "Esc 或 × 关闭"
+    WINDOW_TITLE = "Kirara 上下文"
+    CURSOR = win32con.IDC_ARROW
+
+    WIDTH = 440
+
+    def __init__(self, owner, dpi):
+        self._service = (None, False)
+        self._probed = False
+        super().__init__(owner, dpi)
+
+    # ---- 数据 ----
+
+    def _target_session(self):
+        owner = self.owner
+        if getattr(owner, "chat_target", "hub") == "current":
+            return _latest_session_id()
+        return _KIRARA_SESSION_ID
+
+    def _summary(self):
+        sid = self._target_session()
+        data = _load_session_detail(sid) or {}
+        # 会话文件可能被外部工具写过：只认合法消息项，坏数据不让面板崩掉
+        messages = [item for item in (data.get("messages") or []) if isinstance(item, dict)]
+        chars = sum(len(str(item.get("content") or "")) for item in messages)
+        updated = data.get("updated_at") or 0.0
+        try:
+            stamp = time.strftime("%m-%d %H:%M", time.localtime(float(updated)))
+        except (TypeError, ValueError, OSError):
+            stamp = "未知"
+        models = self._models()
+        return {
+            "sid": sid,
+            "title": str(data.get("title") or sid),
+            "count": len(messages),
+            "chars": chars,
+            "tokens": int(chars / 1.6),
+            "stamp": stamp,
+            "tail": messages[-3:],
+            "models": models,
+        }
+
+    @staticmethod
+    def _models():
+        try:
+            with open(os.path.join(_PACKAGE_DIR, "manifest.json"), "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            return {}
+        models = ((data.get("config") or {}).get("models") or {})
+        runtime = models.get("runtime") or {}
+        return {
+            "label": str(models.get("label") or "未声明"),
+            "system": str(models.get("persona_system") or "Kirara"),
+            "window": runtime.get("context_window") or 0,
+            "backend": str(runtime.get("backend") or ""),
+        }
+
+    # ---- 布局 ----
+
+    def _content_layout(self):
+        d = self._dpi
+        width = int(round(self.WIDTH * d))
+        self._line_h = int(round(21 * d))
+        block_gap = int(round(12 * d))
+        # 会话 4 行（标题+2 行 · 末尾空行） / 最近三轮 4 行 / 模型 4 行 / 服务 3 行
+        lines = 4 + 4 + 4 + 3
+        height = (self._pad + self._title_h + int(round(8 * d))
+                  + lines * self._line_h + block_gap * 3 + self._pad)
+        self._size = (width, height)
+        self._body_top = self._pad + self._title_h + int(round(10 * d))
+        self._block_gap = block_gap
+
+    # ---- 绘制 ----
+
+    def _draw_content(self, canvas, draw):
+        d = self._dpi
+        body = _font(11.5 * d)
+        head = _font(10.5 * d)
+        max_w = self._size[0] - self._pad * 2
+        info = self._summary()
+        y = self._body_top
+
+        def heading(text):
+            nonlocal y
+            draw.text((self._pad, y), text, font=head, fill=_UI_MUTED + (255,), anchor="lm")
+            y += self._line_h
+
+        def line(text, color=None):
+            nonlocal y
+            draw.text((self._pad, y), _clip_text(body, text, max_w), font=body,
+                      fill=(color or _UI_TEXT) + (255,), anchor="lm")
+            y += self._line_h
+
+        heading("会话")
+        line("%s · %s" % (info["sid"], info["title"]), _UI_PURPLE)
+        line("消息 %d 条 · 上下文约 %d 字符 / 约 %d token"
+             % (info["count"], info["chars"], info["tokens"]))
+        line("最近更新 %s" % info["stamp"])
+        y += self._block_gap
+
+        heading("最近三轮")
+        if info["tail"]:
+            for message in info["tail"]:
+                role = "你" if message.get("role") == "user" else "绮罗罗"
+                content = str(message.get("content") or "").replace("\n", " ")
+                line("%s：%s" % (role, content),
+                     None if message.get("role") == "user" else _UI_PINK)
+        else:
+            line("这个会话还没有消息")
+        y += self._block_gap
+
+        models = info["models"]
+        heading("模型与人设")
+        line("对话模型 %s" % models.get("label", "未声明"))
+        line("system 触发词 %s · 上下文窗口 %s"
+             % (models.get("system", "Kirara"), models.get("window") or "未声明"))
+        line("后端 %s" % (models.get("backend") or "未声明"))
+        y += self._block_gap
+
+        base, online = self._service
+        heading("服务")
+        line(base or "未找到 lifecycle_server.json，服务可能没启动")
+        line("连通状态 %s" % ("在线" if online else ("离线" if self._probed else "检测中…")),
+             _UI_PURPLE if online else (_UI_PINK if self._probed else _UI_MUTED))
+
+    # ---- 服务探活（后台线程，避免阻塞窗口出现） ----
+
+    def show(self):
+        super().show()
+        if not self._probed:
+            self._probed = True
+            threading.Thread(target=self._probe, name="kirara-context-probe",
+                             daemon=True).start()
+
+    def _probe(self):
+        base = _server_base_url()
+        online = False
+        if base:
+            try:
+                with urllib.request.urlopen(base + "/api/health", timeout=1.5) as response:
+                    online = response.status == 200
+            except Exception:
+                online = False
+        self._service = (base, online)
+        hwnd = self.hwnd
+        if hwnd:
+            try:
+                win32gui.PostMessage(hwnd, _CHAT_ASYNC_MSG, 0, 0)
+            except win32gui.error:
+                pass
+
+    def _content_async(self):
+        self._render()
+        return True
+
+    def reload(self):
+        """重新读盘并重新探活（再次打开面板时调用）。"""
+        self._probed = True
+        self._service = (None, False)
+        self._render()
+        threading.Thread(target=self._probe, name="kirara-context-probe",
+                         daemon=True).start()
+
+
 class ChatPanel(PopupWindow):
     """「提示词」珠子改造成的 Kirara 专属对话面板。
 
@@ -2538,14 +3113,21 @@ class ChatPanel(PopupWindow):
 
     # ---- 读写同一份会话文件 ----
 
+    def _session_id(self):
+        """会话目标：hub 固定 Kirara 中枢；current 跟随最近一次对话。"""
+        owner = getattr(self, "owner", None)
+        if owner is not None and getattr(owner, "chat_target", "hub") == "current":
+            return _latest_session_id()
+        return _KIRARA_SESSION_ID
+
     def _load(self):
-        data = _load_session_detail(_KIRARA_SESSION_ID) or {}
+        data = _load_session_detail(self._session_id()) or {}
         self._messages = list(data.get("messages") or [])
         self._session_system = str(data.get("system") or "")
         self._sig = self._session_sig()
 
     def _session_sig(self):
-        path = os.path.join(_SESSIONS_DIR, _KIRARA_SESSION_ID + ".json")
+        path = os.path.join(_SESSIONS_DIR, self._session_id() + ".json")
         try:
             stat = os.stat(path)
             return (stat.st_mtime_ns, stat.st_size)
@@ -2898,7 +3480,9 @@ class ChatPanel(PopupWindow):
     def _initial_sync(self):
         """打开面板时确保 Kirara 会话存在；服务不可用时只显示本地记录。"""
         try:
-            self._ensure_session()
+            # 中枢会话由宿主按 MOD 声明创建；跟随「当前对话」时会话本来就存在
+            if self._session_id() == _KIRARA_SESSION_ID:
+                self._ensure_session()
             self._status = ""
         except Exception as error:
             self._status = str(error)
@@ -2951,7 +3535,7 @@ class ChatPanel(PopupWindow):
                 raise RuntimeError("未找到 SimChat 服务地址")
             payload = json.dumps({
                 "message": text,
-                "session_id": _KIRARA_SESSION_ID,
+                "session_id": self._session_id(),
                 # system 取 MOD 声明并写入会话文件的触发词（模型卡：Kirara）
                 "system": self._session_system or None,
             }).encode("utf-8")
