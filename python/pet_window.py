@@ -19,6 +19,9 @@ import ctypes
 import json
 import math
 import os
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -29,14 +32,22 @@ import win32con
 import win32gui
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
+try:  # 作为脚本直接运行时没有包上下文
+    from . import arc_fx
+except ImportError:  # pragma: no cover
+    import arc_fx
+
 _PACKAGE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _COMMON_DIR = os.path.join(_PACKAGE_DIR, "sprites", "characters", "kirara", "common")
 _DEFAULT_SPRITE = os.path.join(_COMMON_DIR, "kirara-common-default.png")
+# WebView2 子窗口：目前只接「提示词」对话面板（python/pet_webui.py）
+_WEBUI_DIR = os.path.join(_PACKAGE_DIR, "webui")
+_WEBUI_ENTRY = os.path.join(_PACKAGE_DIR, "python", "pet_webui.py")
 
 # 皮肤显示名：以 kirara.html「切换装扮」里的 h3 为准，键是磁盘上真实存在的文件名。
 # 与旧代码/旧网页对不上的地方见 README 式的注释，不改文件、不猜文件名。
 _SKIN_LABELS = {
-    "kirara-common-default.png": "绮罗罗机甲 Mk.1",        # kirara.html: 绮罗罗机甲 Mk.1
+    "kirara-common-default.png": "绮罗天使礼服",      
     "kirara-casual1-default.png": "默认服装",              # kirara.html: 默认服装
     "kirara-sightseeing-default.png": "郊游服装",          # kirara.html: 郊游服装（内容与 catPajama 完全相同）
     "kirara-xmas-default.png": "圣诞节服装",               # kirara.html: 圣诞节服装
@@ -64,7 +75,7 @@ _SKIN_DESCRIPTIONS = {
     "kirara-catPajama-default.png": "哈基米~🐱",
     "kirara-swimsuit-default.png": "夏天~和绮罗去游泳吧！说到夏天果然泳装最棒了呢~！(●ˇ∀ˇ●)",
     "kirara-qipao-default.png": "我恭喜你发财，我恭喜你精彩……最好的请过来，不好的请走开……哦礼多人不怪",
-    "kirara-common-default.png": "绮罗的“战斗服”，亦在本社的《Special Ops》系列游戏中登场过。 （忘了天选姬吧，我当智能体养你……(*/ω＼*)）",
+    "kirara-common-default.png": "绮罗参加重要活动时穿着的礼服。忘了天选姬吧，我当智能体养你……(*/ω＼*)",
     "kirara-ebina-default.png": "一种claw-like agent, 她可以管理你的日程，自动回复电子邮件，查出你欠了花呗多少钱，还会威风堂堂地部署烂代码。",
 }
 
@@ -153,6 +164,12 @@ _TIMER_ANIM = 1
 _TIMER_BUBBLE = 2
 _ANIM_FRAME_MS = 16
 _ANIM_OPEN_S = 0.62
+# 悬停特效：突触 / 像素浪潮 / 子环栈
+_TIMER_FX = 3
+_FX_FRAME_MS = 16
+_FX_SPAN_DEG = 96.0        # 单按钮弧栈的角度范围
+_FX_STACK_PX = 50.0        # 弧栈从按钮边缘向外的总高度（设备无关像素）
+_FX_GOLD = (255, 206, 96)
 _ANIM_CLOSE_S = 0.38
 _WM_MOUSELEAVE = 0x02A3
 _TME_LEAVE = 0x00000002
@@ -601,6 +618,26 @@ def _skin_thumbnail(path, size):
     return circular
 
 
+def _warm_caches(dpi):
+    """后台预热字体与皮肤缩略图缓存。
+
+    浮窗（皮肤选择/对话面板）构造时同步解码全部立绘（每张 PNG decode+LANCZOS
+    缩放数百毫秒），首次打开要卡一秒以上。桌宠常驻进程在此预先填好缓存，
+    用户点开任何浮窗时缓存已热，与宿主环境差异无关。
+    """
+    try:
+        for size in (9.5, 10, 10.5, 11, 11.5, 12, 12.5, 18):
+            _font(int(round(size * dpi)))
+    except Exception:
+        pass
+    try:
+        thumb = max(16, int(round(_PICKER_THUMB * dpi)))
+        for _label, _name, path, _on, _desc in discover_skins():
+            _skin_thumbnail(path, thumb)
+    except Exception:
+        pass
+
+
 # ---- 按钮绘制 ----
 
 
@@ -744,6 +781,9 @@ class LayeredPet:
         self._dpi = 1.0
         self._skin_picker = None
         self._prompt_panel = None  # 兼容旧命名；实际是 Kirara 对话面板
+        # WebView2 面板：kind -> Popen（目前只有对话面板）
+        self._web_panels = {}
+        self._webui_specs = []
         self._sprite_img = None
         self._sprite_alpha = b""
         self._metrics = None
@@ -766,6 +806,13 @@ class LayeredPet:
         self._bubble_until = 0.0
         self._bubble_rect = None
         self._line_index = 0
+
+        # 悬停特效状态：静态底图 + 脏区预乘
+        self._fx_base = None
+        self._fx_plain = None
+        self._fx_pm = None
+        self._fx_start = 0.0
+        self._fx_timer_on = False
 
     # ---- 对外 ----
 
@@ -851,6 +898,13 @@ class LayeredPet:
         )
         print("[pet] 工作区=%s 目标位置=(%d,%d) 实际=%s"
               % (_work_area(), x, y, win32gui.GetWindowRect(self.hwnd)))
+        # 窗口已显示：后台预热字体/缩略图 + 预启动隐藏 webui 面板，浮窗首开不再卡顿
+        threading.Thread(
+            target=_warm_caches, args=(self._dpi,), name="kirara-pet-warmup", daemon=True
+        ).start()
+        threading.Thread(
+            target=self._prelaunch_web_panels, name="kirara-pet-webui-prelaunch", daemon=True
+        ).start()
         self._ready.set()
 
     # ---- 精灵与几何 ----
@@ -870,6 +924,9 @@ class LayeredPet:
         # 立绘尺寸变了，环的几何随之变化，预渲染图层作废
         self._ring_glow = None
         self._ring_body = None
+        self._fx_base = None
+        self._fx_plain = None
+        self._fx_pm = None
         if not initial and self.hwnd:
             self._apply_geometry(old_metrics)
 
@@ -882,7 +939,10 @@ class LayeredPet:
         # 窗口要同时容纳环本体、环辉光、以及穿在环上的按钮（按钮圆心在环上，外侧还要多半个直径）
         glow_extent = stroke * 1.5 + _RING_GLOW_BLUR * d * 3.0
         btn_extent = self._btn_r * 1.08
-        ring_extent = ring_radius + stroke / 2.0 + max(glow_extent, btn_extent) + 6 * d
+        # 悬停弧栈从按钮边缘继续向外铺，画布要给足这段高度
+        stack_extent = self._btn_r + (_FX_STACK_PX + 8) * d
+        ring_extent = ring_radius + stroke / 2.0 + max(
+            glow_extent, btn_extent, stack_extent) + 6 * d
         margin_x = int(math.ceil(max(0.0, ring_extent - width / 2.0)))
         # 顶部/底部在环之外再留出气泡与悬浮标签的位置
         margin_top = int(math.ceil(max(128 * d, ring_extent - height / 2.0 + 24 * d)))
@@ -934,15 +994,16 @@ class LayeredPet:
         )
         self._home = self._compute_home()
         self._hover = None
+        self._invalidate_fx_base()
         self._render()
 
-    def _compose(self):
+    def _compose(self, with_buttons=True):
         metric = self._metrics
         canvas = Image.new(
             "RGBA", (metric["canvas_w"], metric["canvas_h"]), (0, 0, 0, 0)
         )
 
-        # 图层顺序（自下而上）：环辉光 → 环本体 → 立绘 → 按钮 → 预留圆弧层 → 气泡
+        # 图层顺序（自下而上）：环辉光 → 环本体 → 立绘 → 突触 → 按钮 → 弧栈 → 气泡
         # 环与按钮分开绘制、分开合成；辉光只属于环，按钮保持扁平
         hotspots = []
         if self._progress > 0.001:
@@ -950,17 +1011,22 @@ class LayeredPet:
 
         canvas.alpha_composite(self._sprite_img, (metric["mx"], metric["mt"]))
 
-        if self._progress > 0.001:
-            hotspots = self._draw_ring_buttons(canvas)
+        hover = self._hover if (with_buttons and self._progress > 0.9) else None
+        if hover is not None:
+            self._draw_synapse(canvas, hover)
 
-        # 预留：同心圆弧控件层。坐标基准统一取 self._ring_geometry()（同一圆心/半径），
-        # 画在这里即可叠在按钮之下、气泡之上。
+        if with_buttons and self._progress > 0.001:
+            hotspots = self._draw_ring_buttons(canvas)
+            self._draw_idle_arcs(canvas, hotspots)
+            if hover is not None:
+                self._draw_arc_stack(canvas, hover)
 
         now = time.perf_counter()
         if self._bubble_text and now < self._bubble_until:
             self._draw_bubble(canvas)
 
-        self._hotspots = hotspots if self._progress > 0.9 else []
+        if with_buttons:
+            self._hotspots = hotspots if self._progress > 0.9 else []
         return canvas
 
     def _render(self):
@@ -974,6 +1040,95 @@ class LayeredPet:
 
     def _paint(self, data, width, height):
         _paint_layered(self.hwnd, data, width, height)
+
+    # ---- 悬停特效渲染：静态底图缓存 + 脏区预乘 ----
+
+    def _invalidate_fx_base(self):
+        self._fx_base = None
+        self._fx_plain = None
+        self._fx_pm = None
+
+    def _ensure_fx_base(self):
+        """整帧里不变的环/立绘/按钮烤进底图；悬停按钮从「无按钮版」还原。"""
+        if self._fx_base is not None and getattr(self, "_fx_base_progress", None) == self._progress:
+            return
+        saved_hover, saved_bubble = self._hover, self._bubble_text
+        self._hover, self._bubble_text = None, ""
+        try:
+            self._fx_base = self._compose()
+            self._fx_plain = self._compose(with_buttons=False)
+        finally:
+            self._hover, self._bubble_text = saved_hover, saved_bubble
+        self._fx_pm = _premultiply(self._fx_base)[0]
+        self._fx_base_progress = self._progress
+
+    @staticmethod
+    def _union_box(rects, canvas):
+        left = max(0, int(min(rect[0] for rect in rects)))
+        top = max(0, int(min(rect[1] for rect in rects)))
+        right = min(canvas.width, int(max(rect[2] for rect in rects)))
+        bottom = min(canvas.height, int(max(rect[3] for rect in rects)))
+        if right <= left or bottom <= top:
+            return None
+        return left, top, right, bottom
+
+    def _render_fx(self):
+        """悬停稳态帧：只重画按钮/突触/弧栈所在脏区，其余走缓存。"""
+        if not self.hwnd or self._progress <= 0.9 or self._hover is None:
+            self._render()
+            return
+        self._ensure_fx_base()
+        index = self._hover
+        d = self._dpi
+        canvas = self._fx_base.copy()
+        cx, cy, eased = self._button_center(index)
+        radius = self._btn_r * (0.3 + 0.7 * eased) * 1.08
+        btn_box = (cx - radius - 8 * d, cy - radius - 8 * d,
+                   cx + radius + 8 * d, cy + radius + 36 * d)
+        self._restore_patch(canvas, btn_box)
+
+        rects = [btn_box]
+        rect = self._draw_synapse(canvas, index)
+        if rect:
+            rects.append(rect)
+        hotspot = self._draw_single_button(canvas, index)
+        if hotspot is not None:
+            self._draw_hover_label(canvas, [hotspot])
+        rect = self._draw_arc_stack(canvas, index)
+        if rect:
+            rects.append(rect)
+        if self._bubble_text and time.perf_counter() < self._bubble_until:
+            self._draw_bubble(canvas)
+            if self._bubble_rect:
+                rects.append(self._bubble_rect)
+
+        dirty = self._union_box(rects, canvas)
+        if dirty is None:
+            data = self._fx_pm
+        else:
+            buffer = bytearray(self._fx_pm)
+            patch_data = _premultiply(canvas.crop(dirty))[0]
+            stride = canvas.width * 4
+            patch_w = (dirty[2] - dirty[0]) * 4
+            for row in range(dirty[3] - dirty[1]):
+                src = row * patch_w
+                dst = (dirty[1] + row) * stride + dirty[0] * 4
+                buffer[dst:dst + patch_w] = patch_data[src:src + patch_w]
+            data = bytes(buffer)
+
+        self._alpha = canvas.getchannel("A").tobytes()
+        self._size = canvas.size
+        self._paint(data, canvas.width, canvas.height)
+
+    def _restore_patch(self, canvas, box):
+        """把悬停按钮所在区域还原成「没有按钮」的底图，避免放大后露出旧按钮边缘。"""
+        left = max(0, int(box[0]))
+        top = max(0, int(box[1]))
+        right = min(canvas.width, int(box[2]))
+        bottom = min(canvas.height, int(box[3]))
+        if right <= left or bottom <= top:
+            return
+        canvas.paste(self._fx_plain.crop((left, top, right, bottom)), (left, top))
 
     # ---- 圆形按钮阵列 ----
 
@@ -1057,8 +1212,35 @@ class LayeredPet:
         local = max(0.0, min(1.0, local))
         return 1.0 - (1.0 - local) ** 3
 
-    def _draw_ring_buttons(self, canvas):
+    def _button_center(self, index):
+        """按钮圆心：静止时落在环上，展开过程中沿半径向外滑。"""
         geo = self._ring_geometry()
+        eased = self._button_progress(index, self._progress)
+        angle = math.radians(_RING_ANGLES[index] + (1.0 - eased) * -70.0)
+        radius_factor = 0.25 + 0.75 * eased
+        cx = geo["cx"] + math.cos(angle) * geo["radius"] * radius_factor
+        cy = geo["cy"] + math.sin(angle) * geo["radius"] * radius_factor
+        return cx, cy, eased
+
+    def _draw_single_button(self, canvas, index):
+        key = _BTN_SPECS[index][0]
+        cx, cy, eased = self._button_center(index)
+        if eased <= 0.02:
+            return None
+        hovered = self._hover == index
+        scale = (0.3 + 0.7 * eased) * (1.08 if hovered else 1.0)
+        radius = self._btn_r * scale
+        sprite = self._button_images[(key, hovered)]
+        disp = max(8, int(round(sprite.width * radius / _BTN_RENDER_RADIUS)))
+        button = sprite.resize((disp, disp), Image.BILINEAR)
+        if eased < 0.999:
+            button.putalpha(button.getchannel("A").point(lambda v: int(v * eased)))
+        canvas.alpha_composite(
+            button, (int(round(cx - disp / 2.0)), int(round(cy - disp / 2.0)))
+        )
+        return (index, key, cx, cy, max(radius, 14 * self._dpi))
+
+    def _draw_ring_buttons(self, canvas):
         d = self._dpi
         hotspots = []
         order = [i for i in range(len(_BTN_SPECS)) if i != self._hover]
@@ -1066,29 +1248,9 @@ class LayeredPet:
             order.append(self._hover)
 
         for index in order:
-            key, _label, _tint, _glow = _BTN_SPECS[index]
-            eased = self._button_progress(index, self._progress)
-            if eased <= 0.02:
-                continue
-
-            angle = math.radians(_RING_ANGLES[index] + (1.0 - eased) * -70.0)
-            radius_factor = 0.25 + 0.75 * eased
-            # 静止时圆心正好落在环上，展开过程中沿半径向外滑到环上
-            cx = geo["cx"] + math.cos(angle) * geo["radius"] * radius_factor
-            cy = geo["cy"] + math.sin(angle) * geo["radius"] * radius_factor
-
-            hovered = self._hover == index
-            scale = (0.3 + 0.7 * eased) * (1.08 if hovered else 1.0)
-            radius = self._btn_r * scale
-            sprite = self._button_images[(key, hovered)]
-            disp = max(8, int(round(sprite.width * radius / _BTN_RENDER_RADIUS)))
-            button = sprite.resize((disp, disp), Image.BILINEAR)
-            if eased < 0.999:
-                button.putalpha(button.getchannel("A").point(lambda v: int(v * eased)))
-            canvas.alpha_composite(
-                button, (int(round(cx - disp / 2.0)), int(round(cy - disp / 2.0)))
-            )
-            hotspots.append((index, key, cx, cy, max(radius, 14 * d)))
+            hotspot = self._draw_single_button(canvas, index)
+            if hotspot is not None:
+                hotspots.append(hotspot)
 
         if self._hover is not None and self._progress > 0.9:
             self._draw_hover_label(canvas, hotspots)
@@ -1126,6 +1288,107 @@ class LayeredPet:
             )
             canvas.alpha_composite(layer)
             return
+
+    # ---- 悬停特效：突触 / 像素浪潮 / 子环栈 ----
+
+    # ---- 悬停特效：参数在这里组装，绘制交给 arc_fx ----
+
+    def _sprite_edge_point(self, cx, cy):
+        """环心 → 按钮的射线与立绘矩形边界的交点，即突触起点。"""
+        metric = self._metrics
+        center_x = metric["mx"] + metric["sprite_w"] / 2.0
+        center_y = metric["mt"] + metric["sprite_h"] / 2.0
+        dx, dy = cx - center_x, cy - center_y
+        if math.hypot(dx, dy) < 1e-6:
+            return center_x, center_y
+        tx = (metric["sprite_w"] / 2.0) / abs(dx) if abs(dx) > 1e-6 else float("inf")
+        ty = (metric["sprite_h"] / 2.0) / abs(dy) if abs(dy) > 1e-6 else float("inf")
+        t = min(tx, ty)
+        return center_x + dx * t, center_y + dy * t
+
+    def _draw_synapse(self, canvas, index):
+        """金色突触：起点在立绘边缘、终点在按钮前，绘制由 arc_fx 负责。"""
+        d = self._dpi
+        if self._progress <= 0.9:
+            return None
+        cx, cy, eased = self._button_center(index)
+        if eased <= 0.05:
+            return None
+        start_x, start_y = self._sprite_edge_point(cx, cy)
+        dx, dy = cx - start_x, cy - start_y
+        length = math.hypot(dx, dy)
+        if length < 6 * d:
+            return None
+        ux, uy = dx / length, dy / length
+        # 立绘到环可能很短（环是立绘的外接圆）：起点外挪，保证浪潮有足够立方体
+        min_len = 26 * d
+        if length < min_len:
+            start_x, start_y = cx - ux * min_len, cy - uy * min_len
+        pad_end = self._btn_r * eased * 0.92
+        end_x, end_y = cx - ux * pad_end, cy - uy * pad_end
+        return arc_fx.draw_synapse(
+            canvas, (start_x, start_y), (end_x, end_y), arc_fx.SynapseSpec(),
+            d, time.perf_counter() - self._fx_start)
+
+    def _draw_idle_arcs(self, canvas, hotspots):
+        """未悬停时每颗按钮外侧那一圈细弧（层级在按钮之上）。"""
+        spec = arc_fx.IdleArcSpec()
+        geo = self._ring_geometry()
+        for index, _key, cx, cy, radius in hotspots:
+            if index == self._hover:
+                continue
+            outward = math.degrees(math.atan2(cy - geo["cy"], cx - geo["cx"]))
+            arc_fx.draw_idle_arc(canvas, cx, cy, outward, radius, spec, self._dpi)
+
+    def _fx_stack_layers(self, base, outward, d):
+        """Kirara 当前这套弧栈的调用方配置；换用途时改这里即可，arc_fx 不用动。"""
+        layers = []
+        for i, label in enumerate("ABC"):
+            layers.append(arc_fx.ArcLayer(
+                radius=base + (3.0 + i * 4.0) * d,
+                thickness=2.6, color=(126, 220, 255, 236 - i * 34),
+                label=label, label_angle=outward - 30.0 + i * 25.0,
+                label_offset=5.0, label_size=8.0))
+        perf = (("CPU", (120, 220, 255)), ("VRAM", (255, 178, 96)),
+                ("TOPS", (186, 148, 255)))
+        for gi, (label, color) in enumerate(perf):
+            base_r = base + (17.0 + gi * 8.0) * d
+            for bi in range(2):
+                layers.append(arc_fx.ArcLayer(
+                    radius=base_r + bi * 2.6 * d, thickness=2.0,
+                    color=color + (170 - bi * 60,), kind="gauge",
+                    value=lambda data, clock, gi=gi: (
+                        0.55 + 0.3 * math.sin(clock * 1.3 + gi * 2.1)),
+                ))
+            layers.append(arc_fx.ArcLayer(
+                radius=base_r, thickness=0, color=color + (220,),
+                label=label, label_angle=outward + _FX_SPAN_DEG / 2.0 + 8.0,
+                label_size=7.0, label_anchor="lm"))
+        layers.append(arc_fx.ArcLayer(
+            radius=base + 43.0 * d, thickness=2.8, color=_FX_GOLD + (235,),
+            kind="progress",
+            value=lambda data, clock: (
+                0.35 + 0.25 * (0.5 + 0.5 * math.sin(clock * 0.9))),
+            data={"nodes": ((0.0, "PREV"), (0.5, "MAIN")), "arrow": True,
+                  "track_thickness": 2.2}))
+        return layers
+
+    def _draw_arc_stack(self, canvas, index):
+        """按钮外侧的同心弧栈；层内容由 _fx_stack_layers 描述。返回脏区。"""
+        d = self._dpi
+        geo = self._ring_geometry()
+        cx, cy, eased = self._button_center(index)
+        if eased <= 0.5 or self._progress <= 0.9:
+            return None
+        outward = math.degrees(math.atan2(cy - geo["cy"], cx - geo["cx"]))
+        clock = time.perf_counter() - self._fx_start
+        reveal = max(0.0, min(1.0, clock / 0.16))
+        reveal = 1.0 - (1.0 - reveal) ** 3
+        base = self._btn_r * (1.08 if self._hover == index else 1.0) + 2.4 * d
+        return arc_fx.draw_stack(
+            canvas, cx, cy, outward, self._fx_stack_layers(base, outward, d),
+            d, clock, font=_font, span_deg=_FX_SPAN_DEG,
+            base_radius=base, reveal=reveal)
 
     # ---- 气泡 ----
 
@@ -1194,6 +1457,9 @@ class LayeredPet:
             self._hover = None
             self._bubble_text = ""
             _user32.KillTimer(self.hwnd, _TIMER_BUBBLE)
+            if self._fx_timer_on:
+                _user32.KillTimer(self.hwnd, _TIMER_FX)
+                self._fx_timer_on = False
         self._anim_base = self._progress
         self._anim_start = time.perf_counter()
         _user32.SetTimer(self.hwnd, _TIMER_ANIM, _ANIM_FRAME_MS, None)
@@ -1213,13 +1479,40 @@ class LayeredPet:
                 if not self._anim_opening:
                     self._menu_open = False
                     self._hover = None
+                else:
+                    # 预先烤静态底图，避免第一次悬停时卡一下
+                    self._invalidate_fx_base()
+                    self._ensure_fx_base()
             self._render()
         elif wparam == _TIMER_BUBBLE:
             if time.perf_counter() >= self._bubble_until:
                 self._bubble_text = ""
                 _user32.KillTimer(hwnd, _TIMER_BUBBLE)
-            self._render()
+            if self._hover is not None and self._progress > 0.9:
+                self._render_fx()
+            else:
+                self._render()
+        elif wparam == _TIMER_FX:
+            if self._hover is None or self._progress <= 0.9:
+                self._stop_fx()
+            else:
+                self._render_fx()
         return 0
+
+    def _start_fx(self):
+        """悬停开始：启动 60fps 特效定时器；相位基准同时重置。"""
+        self._fx_start = time.perf_counter()
+        if self._fx_timer_on or not self.hwnd:
+            return
+        self._fx_timer_on = bool(
+            _user32.SetTimer(self.hwnd, _TIMER_FX, _FX_FRAME_MS, None)
+        )
+
+    def _stop_fx(self):
+        if self._fx_timer_on and self.hwnd:
+            _user32.KillTimer(self.hwnd, _TIMER_FX)
+        self._fx_timer_on = False
+        self._render()
 
     # ---- 按钮动作 ----
 
@@ -1242,7 +1535,7 @@ class LayeredPet:
             win32gui.DestroyWindow(self.hwnd)
 
     def _open_skin_picker(self):
-        """「服装」珠子：打开独立的皮肤选择窗口（同线程，泵在主窗口的消息循环里）。"""
+        """「服装」珠子：保持原生窗口，不走网页。"""
         if self._skin_picker is not None and self._skin_picker.hwnd:
             self._skin_picker.bring_to_front()
             return
@@ -1258,7 +1551,9 @@ class LayeredPet:
             self._skin_picker.close()
 
     def _open_prompt_panel(self):
-        """「提示词」珠子：Kirara 专属对话面板（与网页端共用同一段会话）。"""
+        """「提示词」珠子：优先 WebView2 面板，不可用时回退原生对话面板。"""
+        if self._webui_enabled() and self._open_web_panel("chat"):
+            return
         if self._prompt_panel is not None and self._prompt_panel.hwnd:
             self._prompt_panel.reload()
             self._prompt_panel.bring_to_front()
@@ -1269,6 +1564,139 @@ class LayeredPet:
     def _close_prompt_panel(self):
         if self._prompt_panel is not None and self._prompt_panel.hwnd:
             self._prompt_panel.close()
+
+    # ---- WebView2 面板（目前仅「提示词」对话面板） ----
+
+    @staticmethod
+    def _webui_enabled():
+        """KIRARA_PET_WEBUI=native 可强制回退原生面板。"""
+        mode = (os.environ.get("KIRARA_PET_WEBUI") or "auto").strip().lower()
+        if mode in ("0", "off", "native", "false"):
+            return False
+        if not (os.path.isfile(_WEBUI_ENTRY) and os.path.isdir(_WEBUI_DIR)):
+            return False
+        try:
+            import importlib.util
+
+            return importlib.util.find_spec("webview") is not None
+        except Exception:
+            return False
+
+    def _open_web_panel(self, kind, hidden=False):
+        """拉起 webview 子进程承载面板；已有存活实例时唤起/置前。
+
+        hidden=True：预启动隐藏待命（桌宠显示窗口后后台调用），
+        点击「提示词」时以 touch show flag 唤起，秒开。
+        kind 预留给后续窗口（设置、插件等），目前只实现 chat。
+        """
+        if kind != "chat":
+            return False
+        proc = self._web_panels.get(kind)
+        alive = proc is not None and proc.poll() is None
+        spec = self._webui_spec(kind)
+        if spec is None:
+            return False
+        show_flag = os.path.join(tempfile.gettempdir(),
+                                 "kirara_pet_%s_%d.showflag" % (kind, os.getpid()))
+        spec["show_flag"] = show_flag
+        if alive:
+            if hidden:
+                return True
+            try:
+                with open(show_flag, "a", encoding="utf-8"):
+                    os.utime(show_flag, None)
+            except OSError:
+                pass
+            return True
+        path = os.path.join(tempfile.gettempdir(),
+                            "kirara_pet_%s_%d.json" % (kind, os.getpid()))
+        try:
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(spec, handle, ensure_ascii=False)
+        except OSError as error:
+            self._show_bubble("网页面板配置写入失败：%s" % str(error)[:32], 3.0)
+            return False
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        cmd = [sys.executable, _WEBUI_ENTRY, "--spec", path]
+        if hidden:
+            cmd.append("--hidden")
+        try:
+            proc = subprocess.Popen(cmd, creationflags=flags)
+        except Exception as error:
+            self._show_bubble("网页面板启动失败：%s" % str(error)[:40], 3.0)
+            return False
+        self._web_panels[kind] = proc
+        if path not in self._webui_specs:
+            self._webui_specs.append(path)
+        if not hidden:
+            try:
+                with open(show_flag, "a", encoding="utf-8"):
+                    os.utime(show_flag, None)
+            except OSError:
+                pass
+        return True
+
+    def _prelaunch_web_panels(self):
+        """后台预启动 WebView2 面板（隐藏待命）：点击「提示词」时秒开。"""
+        if not self._webui_enabled():
+            return
+        try:
+            self._open_web_panel("chat", hidden=True)
+        except Exception:
+            pass
+
+    def _close_web_panel(self, kind):
+        proc = self._web_panels.pop(kind, None)
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def _close_all_web_panels(self):
+        for kind in list(self._web_panels):
+            self._close_web_panel(kind)
+        for path in self._webui_specs:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        self._webui_specs = []
+
+    def _webui_spec(self, kind):
+        """只生成对话面板的启动参数；皮肤等其它窗口未接网页，保持原生。"""
+        if kind != "chat" or not self.hwnd:
+            return None
+        d = self._dpi
+        width, height = int(round(420 * d)), int(round(560 * d))
+        work = _work_area()
+        pet = win32gui.GetWindowRect(self.hwnd)
+        gap = int(round(12 * d))
+        x = pet[2] + gap
+        if x + width > work[0] + work[2]:
+            x = pet[0] - width - gap
+        if x < work[0]:
+            x = work[0]
+        y = min(max(work[1], pet[1]), work[1] + work[3] - height)
+        return {
+            "panel": kind,
+            "entry": _WEBUI_ENTRY,
+            "html": os.path.join(_WEBUI_DIR, "chat.html"),
+            "width": width,
+            "height": height,
+            "x": int(x),
+            "y": int(y),
+            "dpi": d,
+            "title": "提示词",
+            "session_id": _KIRARA_SESSION_ID,
+            "sessions_dir": _SESSIONS_DIR,
+            "server_base": _server_base_url() or "",
+            "mod_id": _KIRARA_MOD_ID,
+        }
 
     def apply_skin(self, label, filename):
         """切换皮肤；禁用、缺失或损坏时保持原皮肤并给出提示。"""
@@ -1322,6 +1750,7 @@ class LayeredPet:
     def _on_destroy(self, hwnd, msg, wparam, lparam):
         self._close_skin_picker()
         self._close_prompt_panel()
+        self._close_all_web_panels()
         self.hwnd = None
         win32gui.PostQuitMessage(0)
         return 0
@@ -1360,7 +1789,11 @@ class LayeredPet:
         hovered = self._button_at(local_x, local_y)
         if hovered != self._hover:
             self._hover = hovered
-            self._render()
+            if hovered is None:
+                self._stop_fx()
+            else:
+                self._start_fx()
+                self._render_fx()
         if hovered is not None and not self._tracking_leave:
             track = _TRACKMOUSEEVENT(
                 ctypes.sizeof(_TRACKMOUSEEVENT), _TME_LEAVE, hwnd, 0
@@ -1373,7 +1806,7 @@ class LayeredPet:
         self._tracking_leave = False
         if self._hover is not None:
             self._hover = None
-            self._render()
+            self._stop_fx()
         return 0
 
     def _on_lbutton_up(self, hwnd, msg, wparam, lparam):

@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>提示词</title>
+<link rel="stylesheet" href="ui.css">
+</head>
+<body>
+<div class="panel">
+  <header class="bar pywebview-drag-region">
+    <span class="title">提示词</span>
+    <span class="sub">Kirara</span>
+    <button class="close" id="close" title="关闭">×</button>
+  </header>
+  <div class="msgs" id="msgs">
+    <div class="boot" id="boot"><span class="dot"></span><span class="dot"></span><span class="dot"></span></div>
+  </div>
+  <div class="status" id="status"></div>
+  <div class="composer">
+    <textarea id="input" placeholder="对 Kirara 说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
+    <button class="send" id="send">发送</button>
+  </div>
+</div>
+<script src="chat.js"></script>
+</body>
+</html>

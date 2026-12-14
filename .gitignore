@@ -3,3 +3,7 @@ __pycache__/
 
 # 记忆库（ChromaDB 向量库）属运行时数据，首次运行由 services/init_memory.py 创建
 memories/kirara_memory/
+
+# webui 面板唤起协议的运行时产物（pet_webui --hidden 待命模式的 flag）
+*.showflag
+kirara_pet_*.json
